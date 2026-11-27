@@ -8,7 +8,7 @@ import { isSharedIban, normalizeIban, normalizeName, looksAnonymous } from './ma
 import { matchMonth, findRefundCandidates } from './match.js';
 import { parseFile, extractPdfLines, transactionsFromLines } from './parse.js';
 import { detectTelekomInvoice, parseTelekomInvoice } from './parseInvoice.js';
-import { storeInvoice, openInvoiceDetail } from './invoices.js';
+import { storeInvoice, openInvoiceDetail, invoiceExtras, openExtras, extraRowHtml } from './invoices.js';
 import { getReceived, setReceived, clearReceived, statusFor, STATUS, renderLedger, bookRefund, refundsForTxn, unbookRefundTxn, linkTxn, unlinkTxn, txnIdsOf, partsFor } from './ledger.js';
 
 let importMonth = currentMonth();
@@ -316,6 +316,11 @@ function lastDkbBookingLine() {
 function latestInvoiceLine() {
   const list = state.invoices || [];
   if (!list.length) return '';
+  const ex = openExtras();
+  const exHtml = ex.length ? `
+    <div class="section-label">⚠ Zusatzkosten aus Rechnungen (${ex.length} offen)</div>
+    <div class="imp-list">${ex.slice(0, 20).map((x) => extraRowHtml(x, { showMonth: true })).join('')}</div>
+    <p class="muted small" style="margin:6px 0 10px">Sonderrufnummern, Verbindungen, SMS usw. – „Berechnen“ = als einmaliger Zusatz-Soll bei der Person, ✕ = nicht berechnen. Tippen öffnet die Rechnung.</p>` : '';
   const latest = list.reduce((a, b) =>
     String(b.month || '').localeCompare(String(a.month || '')) > 0 ? b : a);
   const dateStr = latest.date ? ` · Rechnungsdatum ${escapeHtml(fmtDate(latest.date))}` : '';
@@ -324,7 +329,7 @@ function latestInvoiceLine() {
       <b>${escapeHtml(monthLabel(latest.month))}</b></div>
     <p class="muted small" style="margin:6px 0 0">${ICO.info} ${list.length} Rechnung(en) gesamt${dateStr}.
       Verwaltung unter <b>Kosten → Rechnungen</b>.</p>
-  </div>`;
+  </div>${exHtml}`;
 }
 
 function hintHtml() {
@@ -444,9 +449,10 @@ export function pickImportFile() {
             busy = false; renderImport(); return;
           }
           const dup = (state.invoices || []).some((i) => i.id === inv.id);
-          if (!dup) storeInvoice(inv);
+          storeInvoice(inv); // erneuter Import aktualisiert (Entscheidungen bleiben erhalten)
           busy = false; renderImport();
-          toast(dup ? 'Rechnung bereits importiert' : `Rechnung ${monthLabel(inv.month)} importiert`, dup ? '' : 'ok');
+          const nEx = invoiceExtras(inv).length;
+          toast(`Rechnung ${monthLabel(inv.month)} ${dup ? 'aktualisiert' : 'importiert'}${nEx ? ` · ⚠ ${nEx} Zusatzkosten` : ''}`, 'ok');
           showScreen('costs');
           if (window.setCostsTab) window.setCostsTab('rechnungen');
           openInvoiceDetail(inv.id);

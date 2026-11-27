@@ -5,7 +5,9 @@
 // Invoice = {
 //   id, invoiceNumber, month:'YYYY-MM', date:'YYYY-MM-DD',
 //   total, grundpreise, gutschriften|null, fileName, importedAt,
-//   positions: [{ simNr, phone, items:[{label, amount}], charges, credits, subtotal }]
+//   positions: [{ simNr, phone, items:[{label, amount, section, from, to, qty, extra}], charges, credits, subtotal }]
+//   extra = Zusatzkosten (alles außer Grundpreis/Gutschrift, z. B. Sonderrufnummern,
+//           Verbindungen, SMS, Roaming, Drittanbieter) – werden in der App angezeigt.
 // }
 import { parseEUR, parseGermanDate } from './money.js';
 import { extractPdfLines } from './parse.js';
@@ -19,6 +21,18 @@ const SIM_RE = /Mobilfunk-Karten-\/Profilnummer:\s*([\d-]+)/;
 const PHONE_RE = /Mobilfunk-Rufnummer:\s*([\d ]+?)\s+[A-Za-zÄÖÜ]/;
 const ITEM_RE = /^(\d+)\.\s+(.+?)\s+(-?\d[\d.]*,\d{2})\s*€?\s*$/;
 const AMOUNT_ONLY = /^(-?\d[\d.]*,\d{2})\s*€?$/;
+const PERIOD_RE = /(\d{1,2}\.\d{1,2}\.\d{2,4})\s*-\s*(\d{1,2}\.\d{1,2}\.\d{2,4})/;
+// Abschnitts-Überschriften innerhalb eines Karten-Blocks.
+const SECTION_RE = /^(Grundpreise|Verbindungspreise.*|Gutschrift.*|Einmalig.*|Leistungen (anderer|Dritter).*|Drittanbieter.*|Roaming.*|Sonstige.*|Nutzungsabh.*|Zusatz.*|Rabatt.*|Monatliche.*|Inklusiv.*|Auslands.*)$/i;
+const BASE_SECTION = /^(Grundpreise|Gutschrift|Rabatt|Monatliche|Inklusiv)/i;
+const EXTRA_LABEL = /Sonderrufnummer|Verbindung|Versand|SMS|MMS|Roaming|Ausland|Drittanbieter|Premium|Mehrwert|Daten(volumen|nutzung)|Auskunft/i;
+
+// Ist ein Posten eine Zusatzkost (nicht Grundpreis/Gutschrift)?
+export function isExtraItem(item) {
+  if (!item || !(Number(item.amount) > 0)) return false;
+  if (item.section) return !BASE_SECTION.test(item.section);
+  return EXTRA_LABEL.test(item.label || '');
+}
 
 // Erkennt eine Telekom-Mobilfunk-Rechnung anhand eindeutiger Marker.
 // (DKB-Auszüge und der Zahlungs-Log enthalten diese Tokens nicht.)
@@ -51,6 +65,7 @@ export function parseTelekomInvoice(lines, fileName = '') {
   const positions = [];
   const bySim = new Map();
   let cur = null;
+  let section = '';
 
   for (const raw of (lines || [])) {
     const line = String(raw).replace(/\s+/g, ' ').trim();
@@ -72,6 +87,7 @@ export function parseTelekomInvoice(lines, fileName = '') {
         cur = bySim.get(sim);                 // Seitenumbruch: bestehende Position fortsetzen
       } else {
         cur = { simNr: sim, phone: '', items: [], charges: 0, credits: 0, subtotal: NaN };
+        section = '';
         bySim.set(sim, cur);
         positions.push(cur);
       }
@@ -82,11 +98,22 @@ export function parseTelekomInvoice(lines, fileName = '') {
     const phoneM = line.match(PHONE_RE);
     if (phoneM && !cur.phone) { cur.phone = phoneM[1].trim(); continue; }
 
+    if (SECTION_RE.test(line)) { section = line; continue; }
+
     const itemM = line.match(ITEM_RE);
     if (itemM) {
       const amount = parseEUR(itemM[3]);
       if (Number.isFinite(amount)) {
-        cur.items.push({ label: cleanLabel(itemM[2]), amount });
+        const per = itemM[2].match(PERIOD_RE);
+        let label = cleanLabel(itemM[2]).replace(/\s+anteilig berechnet$/i, '');
+        const item = { label, amount, section, from: per ? parseGermanDate(per[1]) : '', to: per ? parseGermanDate(per[2]) : '' };
+        // „Details"-Spalte (Anzahl) bei Zusatzposten, z. B. „Versand zu Sonderrufnummern 1".
+        if (section && !BASE_SECTION.test(section)) {
+          const q = label.match(/^(.*\D)\s+(\d{1,4})$/);
+          if (q) { item.label = q[1].trim(); item.qty = Number(q[2]); }
+        }
+        item.extra = isExtraItem(item);
+        cur.items.push(item);
         if (amount >= 0) cur.charges += amount; else cur.credits += amount;
       }
       continue;
