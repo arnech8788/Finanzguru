@@ -5,6 +5,8 @@ import { ICO, escapeHtml, openModal, updateModalBody, closeModal, confirmDialog,
 import { state, save } from './main.js';
 import { fmtEUR, fmtDate, monthLabel } from './money.js';
 import { reconcileInvoice, resolvePosition, normSim, normPhone } from './invoiceMatch.js';
+import { isExtraItem } from './parseInvoice.js';
+import { getReceived, setReceived } from './ledger.js';
 
 const RECON = {
   paid: { label: 'ausgeglichen', color: '#2fb86b' },
@@ -23,14 +25,130 @@ function findInv(id) {
   return (state.invoices || []).find((i) => i.id === id) || null;
 }
 
-// Import-Pfad: dedupe + speichern.
+// Import-Pfad: dedupe + speichern. Bei erneutem Import einer Rechnung bleiben
+// Entscheidungen zu Zusatzkosten (berechnet/ignoriert) erhalten.
+const itemKey = (pos, it) => `${normSim(pos.simNr)}|${it.label}|${Number(it.amount).toFixed(2)}|${it.from || ''}`;
 export function storeInvoice(inv) {
   if (!Array.isArray(state.invoices)) state.invoices = [];
   const idx = state.invoices.findIndex((i) => i.id === inv.id);
   const isNew = idx < 0;
+  if (!isNew) {
+    const old = new Map();
+    for (const pos of state.invoices[idx].positions || []) for (const it of pos.items || []) old.set(itemKey(pos, it), it);
+    for (const pos of inv.positions || []) for (const it of pos.items || []) {
+      const o = old.get(itemKey(pos, it));
+      if (o && o.charged) it.charged = o.charged;
+      if (o && o.skipped) it.skipped = true;
+    }
+  }
   if (isNew) state.invoices.push(inv); else state.invoices[idx] = inv;
   save();
   return { isNew };
+}
+
+// ---- Zusatzkosten (Sonderrufnummern, Verbindungen, SMS, Drittanbieter …) ----
+// Liste aller Zusatzposten einer Rechnung mit Rufnummer + zugeordneter Person.
+export function invoiceExtras(inv) {
+  const out = [];
+  (inv.positions || []).forEach((pos, pi) => (pos.items || []).forEach((it, ii) => {
+    if (!(it.extra != null ? it.extra : isExtraItem(it))) return;
+    const pid = resolvePosition(pos, state.people, state.invoiceMap);
+    const person = pid ? state.people.find((p) => p.id === pid) : null;
+    out.push({ inv, pi, ii, pos, it, person });
+  }));
+  return out;
+}
+// Noch nicht entschiedene Zusatzposten über alle Rechnungen.
+export function openExtras() {
+  const out = [];
+  for (const inv of state.invoices || []) for (const x of invoiceExtras(inv)) if (!x.it.charged && !x.it.skipped) out.push(x);
+  return out.sort((a, b) => String(b.it.from || b.inv.month).localeCompare(String(a.it.from || a.inv.month)));
+}
+function extraDate(it) {
+  if (!it.from) return '';
+  return it.to && it.to !== it.from ? `${fmtDate(it.from)} – ${fmtDate(it.to)}` : fmtDate(it.from);
+}
+export function extraRowHtml(x, { showMonth = false } = {}) {
+  const { inv, pi, ii, pos, it, person } = x;
+  const who = person ? `${escapeHtml(person.name || '?')}${person.category ? ' · ' + escapeHtml(person.category) : ''}` : '<span class="warn-text">nicht zugeordnet</span>';
+  let right;
+  if (it.charged) {
+    right = `<span class="status-badge" style="--sc:#2fb86b">berechnet</span>
+      <button class="btn btn-sm btn-ghost" onclick="event.stopPropagation();unchargeExtra('${inv.id}',${pi},${ii})">↺</button>`;
+  } else if (it.skipped) {
+    right = `<span class="muted small">ignoriert</span>
+      <button class="btn btn-sm btn-ghost" onclick="event.stopPropagation();unskipExtra('${inv.id}',${pi},${ii})">↺</button>`;
+  } else if (person) {
+    right = `<div class="imp-btns">
+      <button class="btn btn-sm btn-primary" onclick="event.stopPropagation();chargeExtra('${inv.id}',${pi},${ii})">Berechnen</button>
+      <button class="btn btn-sm btn-ghost" title="Nicht berechnen" onclick="event.stopPropagation();skipExtra('${inv.id}',${pi},${ii})">✕</button></div>`;
+  } else {
+    right = `<button class="btn btn-sm btn-ghost" onclick="event.stopPropagation();assignInvoicePos('${inv.id}',${pi})">→ zuordnen</button>`;
+  }
+  return `<div class="imp-row${showMonth ? ' imp-click' : ''}" style="--sc:${it.charged ? '#2fb86b' : it.skipped ? '#8a919e' : '#f5a623'}"${showMonth ? ` onclick="openInvoiceDetail('${inv.id}')"` : ''}>
+    <span class="dash-dot"></span>
+    <div class="dash-meta"><b>${fmtEUR(it.amount)} · ${escapeHtml(it.label)}${it.qty ? ` (${it.qty}×)` : ''}</b>
+      <small style="white-space:normal">${escapeHtml(pos.phone || pos.simNr || 'Karte')} · ${who}${extraDate(it) ? ' · ' + escapeHtml(extraDate(it)) : ''}${showMonth ? ' · Rechnung ' + escapeHtml(monthLabel(inv.month)) : ''}</small></div>
+    <div class="imp-right">${right}</div>
+  </div>`;
+}
+function extraItem(invId, pi, ii) {
+  const inv = findInv(invId);
+  const pos = inv && inv.positions[pi];
+  const it = pos && pos.items[ii];
+  return it ? { inv, pos, it } : null;
+}
+// Als einmaligen Zusatz-Soll im Rechnungsmonat bei der Person eintragen.
+export function chargeExtra(invId, pi, ii) {
+  const x = extraItem(invId, pi, ii);
+  if (!x) return;
+  const pid = resolvePosition(x.pos, state.people, state.invoiceMap);
+  if (!pid) { toast('Erst die Karte einer Person zuordnen', 'err'); return; }
+  const month = x.inv.month;
+  const e = getReceived(pid, month) || {};
+  const note = `${x.it.label}${x.it.from ? ' ' + fmtDate(x.it.from) : ''} ${fmtEUR(x.it.amount)}`;
+  setReceived(pid, month, {
+    extraDue: Math.round(((Number(e.extraDue) || 0) + x.it.amount) * 100) / 100,
+    extraNote: [e.extraNote, note].filter(Boolean).join(' · ')
+  });
+  x.it.charged = { personId: pid, month, note };
+  afterExtraChange(x.inv);
+  toast(`${fmtEUR(x.it.amount)} berechnet (${monthLabel(month)})`, 'ok');
+}
+export function unchargeExtra(invId, pi, ii) {
+  const x = extraItem(invId, pi, ii);
+  if (!x || !x.it.charged) return;
+  const { personId, month, note } = x.it.charged;
+  const e = getReceived(personId, month);
+  if (e) {
+    const notes = String(e.extraNote || '').split(' · ').filter((n) => n && n !== note);
+    setReceived(personId, month, {
+      extraDue: Math.max(0, Math.round(((Number(e.extraDue) || 0) - x.it.amount) * 100) / 100),
+      extraNote: notes.join(' · ')
+    });
+  }
+  delete x.it.charged;
+  afterExtraChange(x.inv);
+  toast('Berechnung zurückgenommen');
+}
+export function skipExtra(invId, pi, ii) {
+  const x = extraItem(invId, pi, ii);
+  if (!x) return;
+  x.it.skipped = true;
+  afterExtraChange(x.inv);
+}
+export function unskipExtra(invId, pi, ii) {
+  const x = extraItem(invId, pi, ii);
+  if (!x) return;
+  delete x.it.skipped;
+  afterExtraChange(x.inv);
+}
+function afterExtraChange(inv) {
+  save();
+  if (document.getElementById('modalOverlay') && window.__invDetailOpen === inv.id) updateModalBody(detailHtml(inv));
+  if (window.renderCosts) window.renderCosts();
+  if (window.renderImport) window.renderImport();
+  if (window.renderLedger) window.renderLedger();
 }
 
 // Rendert die Rechnungs-Liste in das übergebene Element (vom Kosten-Screen aufgerufen).
@@ -70,7 +188,8 @@ function rowHtml(inv) {
 export function openInvoiceDetail(id) {
   const inv = findInv(id);
   if (!inv) return;
-  openModal(`Rechnung ${monthLabel(inv.month)}`, detailHtml(inv));
+  openModal(`Rechnung ${monthLabel(inv.month)}`, detailHtml(inv), { onClose: () => { window.__invDetailOpen = ''; } });
+  window.__invDetailOpen = inv.id;
 }
 
 function detailHtml(inv) {
@@ -104,16 +223,25 @@ function detailHtml(inv) {
       ? `<span class="status-badge" style="--sc:#2fb86b">${escapeHtml(person.name || '?')}</span>`
       : `<button class="btn btn-sm btn-ghost" onclick="assignInvoicePos('${inv.id}',${idx})">→ zuordnen</button>`;
     const credits = pos.credits ? ` · Gutschrift ${fmtEUR(pos.credits)}` : '';
+    const ex = (pos.items || []).filter((it) => (it.extra != null ? it.extra : isExtraItem(it)));
+    const exStr = ex.length ? ` · <span class="warn-text">+${fmtEUR(ex.reduce((a, it) => a + it.amount, 0))} Zusatz</span>` : '';
     return `<div class="imp-row"><span class="dash-dot" style="--sc:${person ? '#2fb86b' : '#5b6270'}"></span>
       <div class="dash-meta"><b>${escapeHtml(pos.phone || pos.simNr || 'Karte')}</b>
-        <small>Grundpreis ${fmtEUR(pos.charges)}${credits} · netto ${fmtEUR(pos.subtotal)}</small></div>
+        <small>Posten ${fmtEUR(pos.charges)}${exStr}${credits} · netto ${fmtEUR(pos.subtotal)}</small></div>
       <div class="imp-right">${right}</div></div>`;
   }).join('');
 
   const unassignedNote = r.unassigned.length
     ? `<p class="muted small" style="margin:8px 0 0">${ICO.info} ${r.unassigned.length} Position(en) noch ohne Person – oben „→ zuordnen" wählen (wird für nächste Rechnungen gelernt).</p>` : '';
 
+  const extras = invoiceExtras(inv);
+  const extrasSum = extras.reduce((a, x) => a + (Number(x.it.amount) || 0), 0);
+  const extrasHtml = extras.length ? `<div class="section-label">⚠ Zusatzkosten (${extras.length} · ${fmtEUR(extrasSum)})</div>
+    <div class="imp-list">${extras.map((x) => extraRowHtml(x)).join('')}</div>
+    <p class="muted small" style="margin:6px 0 0">Sonderrufnummern, Verbindungen, SMS, Drittanbieter usw. (alles außer Grundpreis). „Berechnen“ trägt den Betrag als einmaligen Zusatz-Soll bei der Person im ${escapeHtml(monthLabel(inv.month))} ein.</p>` : '';
+
   return `${overview}
+    ${extrasHtml}
     <div class="section-label">Abgleich pro Person</div>
     <div class="imp-list">${reconRows}</div>
     <div class="card">${reconSum}</div>
@@ -153,8 +281,9 @@ export function assignInvoicePosTo(invId, idx, personId) {
   if (kp) state.invoiceMap['tel:' + kp] = personId;
   save();
   toast('Zugeordnet', 'ok');
-  updateModalBody(detailHtml(inv), `Rechnung ${monthLabel(inv.month)}`);
+  openInvoiceDetail(inv.id);
   if (window.renderCosts) window.renderCosts();
+  if (window.renderImport) window.renderImport();
 }
 
 export async function deleteInvoice(id) {
@@ -172,5 +301,6 @@ export async function deleteInvoice(id) {
 }
 
 Object.assign(window, {
-  openInvoiceDetail, assignInvoicePos, assignInvoicePosTo, deleteInvoice
+  openInvoiceDetail, assignInvoicePos, assignInvoicePosTo, deleteInvoice,
+  chargeExtra, unchargeExtra, skipExtra, unskipExtra
 });
